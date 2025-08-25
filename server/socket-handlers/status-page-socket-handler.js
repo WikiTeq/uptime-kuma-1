@@ -7,6 +7,67 @@ const Database = require("../database");
 const apicache = require("../modules/apicache");
 const StatusPage = require("../model/status_page");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
+const { Notification } = require("../notification");
+
+/**
+ * Get all Slack notifications for a user
+ * @param {number} userID ID of user to get notifications for
+ * @returns {Promise<Array>} Array of Slack notification beans
+ */
+async function getSlackNotifications(userID) {
+    try {
+        const notifications = await R.getAll(
+            "SELECT * FROM notification WHERE user_id = ? AND JSON_EXTRACT(config, '$.type') = 'slack'",
+            [userID]
+        );
+        return notifications.map(notification => ({
+            ...notification,
+            config: JSON.parse(notification.config)
+        }));
+    } catch (error) {
+        log.error("incident-notification", `Failed to get Slack notifications for user ${userID}:`, error);
+        return [];
+    }
+}
+
+/**
+ * Send incident notification to all user's Slack channels
+ * @param {number} userID ID of user to send notifications for
+ * @param {string} incidentTitle Title of the incident
+ * @param {string} statusPageTitle Title of the status page
+ * @param {string} action Action performed ('created' or 'resolved')
+ * @param {string} timestamp Timestamp of the action
+ * @returns {Promise<void>}
+ */
+async function sendIncidentNotification(userID, incidentTitle, statusPageTitle, action, timestamp) {
+    const slackNotifications = await getSlackNotifications(userID);
+
+    if (slackNotifications.length === 0) {
+        log.debug("incident-notification", `No Slack notifications configured for user ${userID}`);
+        return;
+    }
+
+    const actionVerb = action === 'created' ? 'created' : 'resolved';
+    const msg = `🚨 Incident ${actionVerb}: *${incidentTitle}*\n📄 Status Page: *${statusPageTitle}*\n⏰ ${timestamp}`;
+
+    // Send to #monit-alerts channel as per requirements
+    const targetChannel = process.env.SLACK_INCIDENT_CHANNEL || "#monit-alerts";
+
+    for (const notification of slackNotifications) {
+        try {
+            // Override channel for incident notifications
+            const notificationConfig = {
+                ...notification.config,
+                slackchannel: targetChannel.replace('#', '') // Slack API expects channel name without #
+            };
+
+            await Notification.send(notificationConfig, msg);
+            log.info("incident-notification", `Sent ${action} notification for incident "${incidentTitle}" to Slack channel ${targetChannel}`);
+        } catch (error) {
+            log.error("incident-notification", `Failed to send ${action} notification for incident "${incidentTitle}":`, error);
+        }
+    }
+}
 
 /**
  * Socket handlers for status page
@@ -26,11 +87,15 @@ module.exports.statusPageSocketHandler = (socket) => {
                 throw new Error("slug is not found");
             }
 
+            // Get status page info for notification
+            let statusPage = await R.findOne("status_page", " id = ? ", [statusPageID]);
+
             await R.exec("UPDATE incident SET pin = 0 WHERE status_page_id = ? ", [
                 statusPageID
             ]);
 
             let incidentBean;
+            let isNewIncident = false;
 
             if (incident.id) {
                 incidentBean = await R.findOne("incident", " id = ? AND status_page_id = ? ", [
@@ -41,6 +106,7 @@ module.exports.statusPageSocketHandler = (socket) => {
 
             if (incidentBean == null) {
                 incidentBean = R.dispense("incident");
+                isNewIncident = true;
             }
 
             incidentBean.title = incident.title;
@@ -56,6 +122,18 @@ module.exports.statusPageSocketHandler = (socket) => {
             }
 
             await R.store(incidentBean);
+
+            // Send notification for new incidents only
+            if (isNewIncident && statusPage) {
+                const timestamp = dayjs.utc().tz(process.env.TZ || 'America/New_York').format('MMM D, YYYY h:mm A');
+                await sendIncidentNotification(
+                    socket.userID,
+                    incidentBean.title,
+                    statusPage.title,
+                    'created',
+                    timestamp
+                );
+            }
 
             callback({
                 ok: true,
@@ -75,9 +153,36 @@ module.exports.statusPageSocketHandler = (socket) => {
 
             let statusPageID = await StatusPage.slugToID(slug);
 
-            await R.exec("UPDATE incident SET pin = 0 WHERE pin = 1 AND status_page_id = ? ", [
+            if (!statusPageID) {
+                throw new Error("slug is not found");
+            }
+
+            // Get the currently pinned incident before unpinning
+            let incident = await R.findOne("incident", " pin = 1 AND active = 1 AND status_page_id = ? ", [
                 statusPageID
             ]);
+
+            if (incident) {
+                // Get status page info for notification
+                let statusPage = await R.findOne("status_page", " id = ? ", [statusPageID]);
+
+                // Unpin the incident
+                await R.exec("UPDATE incident SET pin = 0 WHERE pin = 1 AND status_page_id = ? ", [
+                    statusPageID
+                ]);
+
+                // Send notification for resolved incident
+                if (statusPage) {
+                    const timestamp = dayjs.utc().tz(process.env.TZ || 'America/New_York').format('MMM D, YYYY h:mm A');
+                    await sendIncidentNotification(
+                        socket.userID,
+                        incident.title,
+                        statusPage.title,
+                        'resolved',
+                        timestamp
+                    );
+                }
+            }
 
             callback({
                 ok: true,
